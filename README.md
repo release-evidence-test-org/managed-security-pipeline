@@ -1,3 +1,3 @@
 # managed-security-pipeline
 
-Managed security pipeline and baseline, owned by the security team. Product repos call it to produce evidence.
+Managed security pipeline and baseline, owned by the security team. CI pipelines call it to produce evidence.
