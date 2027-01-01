@@ -1,0 +1,60 @@
+# The managed security pipeline. It is the only workflow that may record evidence.
+# So far it records which image it was given. The scans come later.
+#
+# A hostile product team may be calling this. Its inputs are untrusted, and so are
+# `vars` and `secrets`, which come from the calling repo. In particular, Chainloop's
+# address must stay written here: whoever receives this job's identity token can
+# record evidence with it.
+name: Managed security pipeline
+on:
+  workflow_call:
+    inputs:
+      image:
+        description: The image to record, as <name>@sha256:<hash>
+        type: string
+        required: true
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash # unlike the default, this fails when any part of a pipe fails
+
+jobs:
+  record:
+    name: Record evidence
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      id-token: write # the identity Chainloop checks. The caller must allow it too
+    env:
+      CHAINLOOP_CONTROL_PLANE_API: "chainloop.my-gaff.net:443"
+      CHAINLOOP_ORGANIZATION: "evidenced-release"
+      DO_NOT_TRACK: "1"
+      IMAGE: ${{ inputs.image }}
+    steps:
+      - name: Check the request
+        run: |
+          # Products are filed under their repo's name, which is unique only within one owner.
+          if [ "$GITHUB_REPOSITORY_OWNER" != "release-evidence-test-org" ]; then
+            echo "::error::Only repos in release-evidence-test-org can use this pipeline"; exit 1
+          fi
+          if ! [[ $IMAGE =~ ^[a-zA-Z0-9][a-zA-Z0-9._:/-]*@sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::image must be <name>@sha256:<hash>"; exit 1
+          fi
+
+      - name: Install the Chainloop CLI
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/chainloop" \
+            "https://github.com/chainloop-dev/chainloop/releases/download/v1.144.1/chainloop-linux-amd64"
+          echo "b16abb5842c74c2679243eb2ac3328699987c5a6a4dfa9cedcfa29c0b2786249  $RUNNER_TEMP/chainloop" | sha256sum --check --quiet
+          chmod +x "$RUNNER_TEMP/chainloop"
+
+      - name: Record evidence
+        run: |
+          attestation() {
+            "$RUNNER_TEMP/chainloop" --yes attestation "$@" --local-state-path "$RUNNER_TEMP/attestation.json"
+          }
+          attestation init --project "${GITHUB_REPOSITORY#*/}" --workflow "managed-security-pipeline"
+          attestation add --name image --kind CONTAINER_IMAGE --value "$IMAGE"
+          attestation push
