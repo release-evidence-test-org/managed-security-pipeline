@@ -1,0 +1,82 @@
+#!/usr/bin/env bash
+# Scans one image: scan <name>@sha256:<hash> <directory>
+# Needs syft, grype and jq. Writes these to the directory:
+#   sbom.cdx.json   what is in the image
+#   findings.json   vulnerabilities found from that SBOM, and DLLs no .deps.json accounts for
+#   summary.md      the findings, for people
+# Exits 0 whatever it finds. Any other exit code means it couldn't scan the image.
+set -euo pipefail
+
+image=${1:-} out=${2:-}
+[[ $image =~ ^[a-z0-9][a-z0-9._:/-]*@sha256:[0-9a-f]{64}$ ]] && [ -d "$out" ] ||
+  { echo "usage: scan <name>@sha256:<hash> <directory>" >&2; exit 2; }
+
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+
+# List every file, not only those Syft recognises as part of a package.
+export SYFT_FILE_METADATA_SELECTION=all
+# Include what each .deps.json says. One above this size counts as listing nothing.
+export SYFT_FILE_CONTENT_GLOBS='**/*.deps.json' SYFT_FILE_CONTENT_SKIP_FILES_ABOVE_SIZE=10000000
+# Straight from the registry, so nothing on this machine can stand in for the image.
+syft scan "registry:$image" -o "cyclonedx-json=$work/sbom.cdx.json" -o "syft-json=$work/syft.json"
+
+# A multi-platform digest covers several images, and Syft scans only one of them.
+scanned=$(jq -r .source.metadata.manifestDigest "$work/syft.json")
+[ "$scanned" = "${image#*@}" ] || {
+  echo "error: ${image#*@} covers several platforms. Use the digest of a single image." >&2; exit 1
+}
+
+# Chainloop holds at most 500K per file here, and a list of every file would exceed that.
+jq -c '.components |= map(select(.type != "file"))' "$work/sbom.cdx.json" >"$out/sbom.cdx.json"
+
+grype "sbom:$out/sbom.cdx.json" -o json --file "$work/grype.json"
+
+jq -cn --arg image "$image" --slurpfile syft "$work/syft.json" --slurpfile grype "$work/grype.json" '
+  # Where publishing puts each file that a .deps.json lists. One that cannot be read lists nothing.
+  def listed: .files[] | select(.contents) | (.location.path | sub("[^/]*$"; "")) as $directory
+    | try (.contents | @base64d | fromjson | .targets[][]
+        | ((.runtime, .native) // {} | keys[] | ., sub(".*/"; "")),
+          (.runtimeTargets // {} | keys[]),
+          (.resources // {} | to_entries[] | .key, "\(.value.locale)/\(.key | sub(".*/"; ""))")
+        | $directory + .) catch empty;
+  ["critical", "high", "medium", "low", "negligible", "unknown"] as $severities
+  | $grype[0] as $grype
+  | [$grype.matches[] | {
+      id: .vulnerability.id,
+      severity: (.vulnerability.severity | ascii_downcase),
+      fix: .vulnerability.fix.state,
+      fixedIn: .vulnerability.fix.versions,
+      package: .artifact.name,
+      version: .artifact.version
+    }] | unique | sort_by(.severity as $s | $severities | index($s)) as $vulnerabilities
+  # Compare the files themselves. Syft lists no package for a DLL it cannot read, and takes
+  # any DLL in a directory named like the .NET runtime for a part of it.
+  | ([$syft[0].files[].location.path | select(test("\\.dll$"; "i"))] - [$syft[0] | listed] | unique) as $dlls
+  | {
+      $image,
+      scanners: {
+        syft: $syft[0].descriptor.version,
+        grype: $grype.descriptor.version,
+        vulnerabilityDatabase: $grype.descriptor.db.status.built
+      },
+      counts: (reduce $severities[] as $s ({}; .[$s] = ($vulnerabilities | map(select(.severity == $s)) | length))
+        + {unaccountedDlls: ($dlls | length)}),
+      $vulnerabilities,
+      unaccountedDlls: $dlls
+    }' >"$out/findings.json"
+
+# Names come from the image, so they can hold anything, including Markdown.
+jq -r '
+  def cell: tostring | gsub("[^A-Za-z0-9 ._:/@+~-]"; "?");
+  def rows($max; row): (.[:$max][] | row), (if length > $max then "\nand \(length - $max) more, in `findings.json`" else empty end);
+  "### Security findings", "", "`\(.image)`", "",
+  "| Critical | High | Medium | Low | Negligible | Unknown | Unaccounted DLLs |", "|---|---|---|---|---|---|---|",
+  "| \([.counts | .critical, .high, .medium, .low, .negligible, .unknown, .unaccountedDlls] | map(tostring) | join(" | ")) |",
+  (.vulnerabilities | map(select(.severity == ("critical", "high"))) | select(length > 0) |
+    "", "| Vulnerability | Severity | Package | Version | Fixed in |", "|---|---|---|---|---|",
+    rows(50; "| \(.id | cell) | \(.severity | cell) | \(.package | cell) | \(.version | cell) | \(.fixedIn | join(" ") | if . == "" then "no fix" else cell end) |")),
+  (.unaccountedDlls | select(length > 0) |
+    "", "No `.deps.json` accounts for these DLLs, so known vulnerabilities in them may be missed:", "",
+    "| DLL |", "|---|", rows(50; "| \(cell) |"))
+' "$out/findings.json" >"$out/summary.md"
