@@ -1,7 +1,8 @@
 # The managed security pipeline. It is the only workflow that may record evidence.
-# So far it records which image it was given. The scans come later.
+# It scans one image, records the evidence in Chainloop and returns the findings.
+# Findings never fail it. It fails only when it can't do its job.
 #
-# A hostile product team may be calling this. Its inputs are untrusted, and so are
+# A hostile product team may be calling this. Its input is untrusted, and so are
 # `vars` and `secrets`, which come from the calling repo. In particular, Chainloop's
 # address must stay written here: whoever receives this job's identity token can
 # record evidence with it.
@@ -9,10 +10,17 @@ name: Managed security pipeline
 on:
   workflow_call:
     inputs:
-      image:
-        description: The image to record, as <name>@sha256:<hash>
+      digest:
+        description: The image to scan, as sha256:<hash>. It must be a single image in ghcr.io/<this repo>
         type: string
         required: true
+    outputs:
+      counts:
+        description: How many findings there are of each kind, as JSON
+        value: ${{ jobs.scan.outputs.counts }}
+      artifact:
+        description: The name of the artifact that holds findings.json, summary.md and the SBOM
+        value: ${{ jobs.scan.outputs.artifact }}
 
 permissions: {}
 
@@ -21,40 +29,86 @@ defaults:
     shell: bash # unlike the default, this fails when any part of a pipe fails
 
 jobs:
-  record:
-    name: Record evidence
+  # One job, because the calling run's other jobs could replace files passed between two.
+  scan:
+    name: Scan and record evidence
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 20
+    # The caller must allow these too.
     permissions:
-      id-token: write # the identity Chainloop checks. The caller must allow it too
+      id-token: write # the identity Chainloop checks
+      packages: read # to pull the image
+    outputs:
+      counts: ${{ steps.show.outputs.counts }}
+      artifact: ${{ steps.show.outputs.artifact }}
     env:
       CHAINLOOP_CONTROL_PLANE_API: "chainloop.my-gaff.net:443"
       CHAINLOOP_ORGANIZATION: "evidenced-release"
       DO_NOT_TRACK: "1"
-      IMAGE: ${{ inputs.image }}
+      DIGEST: ${{ inputs.digest }}
     steps:
-      - name: Check the request
+      - name: Identify the product and commit
         run: |
+          [[ $DIGEST =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::digest must be sha256:<hash>"; exit 1; }
+          # Everything about the caller comes from GitHub's identity token. With this
+          # audience, Chainloop wouldn't accept it.
+          token=$(curl -fsS --retry 3 -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=build-claim" | jq -er .value)
+          echo "::add-mask::$token"
+          jq -R 'split(".")[1] | gsub("-"; "+") | gsub("_"; "/") | @base64d | fromjson' <<<"$token" >"$RUNNER_TEMP/claims.json"
+          repository=$(jq -er .repository "$RUNNER_TEMP/claims.json")
           # Products are filed under their repo's name, which is unique only within one owner.
-          if [ "$GITHUB_REPOSITORY_OWNER" != "release-evidence-test-org" ]; then
-            echo "::error::Only repos in release-evidence-test-org can use this pipeline"; exit 1
-          fi
-          if ! [[ $IMAGE =~ ^[a-zA-Z0-9][a-zA-Z0-9._:/-]*@sha256:[0-9a-f]{64}$ ]]; then
-            echo "::error::image must be <name>@sha256:<hash>"; exit 1
-          fi
+          [ "${repository%%/*}" = "release-evidence-test-org" ] || { echo "::error::Only repos in release-evidence-test-org can use this pipeline"; exit 1; }
+          echo "IMAGE=ghcr.io/${repository,,}@$DIGEST" >>"$GITHUB_ENV"
 
-      - name: Install the Chainloop CLI
+      - name: Fetch this version of the pipeline
         run: |
-          curl -fsSL --retry 3 -o "$RUNNER_TEMP/chainloop" \
-            "https://github.com/chainloop-dev/chainloop/releases/download/v1.144.1/chainloop-linux-amd64"
-          echo "b16abb5842c74c2679243eb2ac3328699987c5a6a4dfa9cedcfa29c0b2786249  $RUNNER_TEMP/chainloop" | sha256sum --check --quiet
-          chmod +x "$RUNNER_TEMP/chainloop"
+          version=$(jq -er .job_workflow_sha "$RUNNER_TEMP/claims.json")
+          git init --quiet "$RUNNER_TEMP/pipeline"
+          git -C "$RUNNER_TEMP/pipeline" fetch --quiet --depth 1 "https://github.com/release-evidence-test-org/managed-security-pipeline" "$version"
+          git -C "$RUNNER_TEMP/pipeline" checkout --quiet "$version"
 
+      - name: Install the scanners and the Chainloop CLI
+        run: |
+          mkdir "$RUNNER_TEMP/bin" && cd "$RUNNER_TEMP/bin"
+          fetch() { # file, hash, URL
+            curl -fsSL --retry 3 -o "$1" "$3"
+            echo "$2  $1" | sha256sum --check --quiet
+          }
+          fetch syft.tar.gz "8bf6b1b9f1cd0b9eaca595f8f4b45f5d2815850a5b0f78d31fac0023772d24e8" "https://github.com/anchore/syft/releases/download/v1.58.0/syft_1.58.0_linux_amd64.tar.gz"
+          fetch grype.tar.gz "eac3d7bfde660dcf286c32da3e470e1dd957fe5fe31bf4b32967587b35fb28fe" "https://github.com/anchore/grype/releases/download/v0.124.0/grype_0.124.0_linux_amd64.tar.gz"
+          fetch chainloop "b16abb5842c74c2679243eb2ac3328699987c5a6a4dfa9cedcfa29c0b2786249" "https://github.com/chainloop-dev/chainloop/releases/download/v1.144.1/chainloop-linux-amd64"
+          tar -xzf syft.tar.gz syft
+          tar -xzf grype.tar.gz grype
+          chmod +x chainloop
+          echo "$PWD" >>"$GITHUB_PATH"
+
+      - name: Scan the image
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin <<<"$TOKEN"
+          mkdir "$RUNNER_TEMP/scan"
+          "$RUNNER_TEMP/pipeline/scan" "$IMAGE" "$RUNNER_TEMP/scan"
+
+      - name: Show the findings
+        id: show
+        run: |
+          cat "$RUNNER_TEMP/scan/summary.md" >>"$GITHUB_STEP_SUMMARY"
+          {
+            echo "counts=$(jq -c .counts "$RUNNER_TEMP/scan/findings.json")"
+            echo "artifact=security-findings-${DIGEST:7:12}"
+          } >>"$GITHUB_OUTPUT"
+
+      # Before the findings are returned, so it is harder to read them and then stop this.
       - name: Record evidence
         run: |
-          attestation() {
-            "$RUNNER_TEMP/chainloop" --yes attestation "$@" --local-state-path "$RUNNER_TEMP/attestation.json"
-          }
-          attestation init --project "${GITHUB_REPOSITORY#*/}" --workflow "managed-security-pipeline"
-          attestation add --name image --kind CONTAINER_IMAGE --value "$IMAGE"
-          attestation push
+          "$RUNNER_TEMP/pipeline/record" "$RUNNER_TEMP/scan" "$RUNNER_TEMP/claims.json"
+
+      - name: Return the findings
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.show.outputs.artifact }}
+          path: ${{ runner.temp }}/scan
+          if-no-files-found: error
+          overwrite: true # when the run is repeated

@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# Records a scan in Chainloop: record <directory> <claims.json>
+# Needs chainloop and jq. The directory is the one `scan` filled. The claims are those of
+# the run's GitHub identity token, and say which product and commit this is.
+set -euo pipefail
+
+[ -f "${1:-}/findings.json" ] && [ -f "${2:-}" ] || { echo "usage: record <directory> <claims.json>" >&2; exit 2; }
+out=$(cd "$1" && pwd)
+
+# The commit is known, but that the image was built from it is only the product team's word.
+jq --slurpfile findings "$out/findings.json" '{
+  image: $findings[0].image,
+  repository, ref, commit: .sha, event: .event_name,
+  run: "https://github.com/\(.repository)/actions/runs/\(.run_id)/attempts/\(.run_attempt)",
+  pipeline: .job_workflow_ref,
+  pipelineVersion: .job_workflow_sha
+} | if all(.[]; . != null) then . else error("the identity token lacks a claim: \(.)") end' "$2" >"$out/build-claim.json"
+
+product=$(jq -r '.repository | split("/")[1]' "$2")
+pipeline=$(jq -r '.job_workflow_ref | split("/")[1]' "$2")
+
+# Inside a git checkout the CLI would add that repo's commit to the evidence.
+state=$(mktemp -d)
+trap 'rm -rf "$state"' EXIT
+cd "$state"
+attestation() { chainloop --yes attestation "$@" --local-state-path "$state/attestation.json"; }
+attestation init --project "$product" --workflow "$pipeline"
+attestation add --name image --kind CONTAINER_IMAGE --value "$(jq -r .image "$out/findings.json")"
+attestation add --name sbom --kind SBOM_CYCLONEDX_JSON --value "$out/sbom.cdx.json"
+attestation add --name findings --kind EVIDENCE --value "$out/findings.json"
+attestation add --name build-claim --kind EVIDENCE --value "$out/build-claim.json"
+attestation push
